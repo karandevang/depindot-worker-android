@@ -10,6 +10,8 @@ data class RegisterRequest(
 
 data class RegisterResponse(
     val worker_id: String,
+    /** Secret for "Authorization: Bearer"; returned only by register. */
+    val worker_token: String?,
     val device_id: String,
     val reputation_score: Int,
     val message: String
@@ -35,13 +37,17 @@ data class SubmitResultResponse(
     val results_count: Int,
     val required: Int,
     val message: String,
-    val reward: Double? = null,           // what this result earned, USD
+    val reward: Double? = null,           // offered for this result, USD (paid once verified correct)
+    val verification: String? = null,     // pending | correct | incorrect | unresolved
     val earnings: EarningsDto? = null     // worker's updated totals
 )
 
 /** Server-side earnings ledger (USD). Same block in submit-result and worker stats. */
 data class EarningsDto(
-    val total: Double,
+    val total: Double,                  // verified correct results only
+    val pending: Double = 0.0,          // waiting for other workers to verify
+    val pending_tasks: Int = 0,
+    val rejected_tasks: Int = 0,        // didn't match the agreed answer
     val last_24h: Double,
     val last_7d: Double,
     val paid_tasks: Int,

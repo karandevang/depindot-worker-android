@@ -23,7 +23,7 @@ import android.util.Log
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
-import com.depindot.worker.api.RegisterRequest
+import com.depindot.worker.data.WorkerAuth
 import com.depindot.worker.api.RetrofitClient
 import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.ui.components.glowEffect
@@ -41,7 +41,8 @@ fun RegistrationScreen(
     val scope = rememberCoroutineScope()
 
     // Generated once per install and reused, so the backend recognises this phone
-    val deviceId = remember { WorkerPrefs.getOrCreateDeviceId(context) }
+    // (WorkerAuth may replace it if the server already has it under another token)
+    var deviceId by remember { mutableStateOf(WorkerPrefs.getOrCreateDeviceId(context)) }
     var isRegistering by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
@@ -50,25 +51,17 @@ fun RegistrationScreen(
         isRegistering = true
         errorText = null
         scope.launch {
-            try {
-                Log.d(TAG, "Register: device_id=$deviceId server=${RetrofitClient.BASE_URL}")
-                val resp = RetrofitClient.apiService.registerWorker(RegisterRequest(deviceId))
-                val workerId = resp.body()?.worker_id
-                if (resp.isSuccessful && !workerId.isNullOrBlank()) {
-                    WorkerPrefs.saveWorkerId(context, workerId)
-                    Log.d(TAG, "Register: success worker_id=$workerId (HTTP ${resp.code()})")
-                    onStartEarning()
-                } else {
-                    Log.d(TAG, "Register: rejected HTTP ${resp.code()}")
-                    errorText = "Registration failed (HTTP ${resp.code()}). Try again."
-                }
-            } catch (e: Exception) {
-                Log.d(TAG, "Register: failed ${e::class.simpleName}: ${e.message}")
-                errorText = "Can't reach server at ${RetrofitClient.BASE_URL}\n" +
-                    "Check the backend is running and on the same WiFi."
-            } finally {
-                isRegistering = false
+            Log.d(TAG, "Register: device_id=$deviceId server=${RetrofitClient.BASE_URL}")
+            when (val outcome = WorkerAuth.register(context)) {
+                is WorkerAuth.Outcome.Registered -> onStartEarning()
+                is WorkerAuth.Outcome.Rejected ->
+                    errorText = "Registration failed (HTTP ${outcome.code}). Try again."
+                is WorkerAuth.Outcome.Unreachable ->
+                    errorText = "Can't reach server at ${RetrofitClient.BASE_URL}\n" +
+                        "Check the backend is running and on the same WiFi."
             }
+            deviceId = WorkerPrefs.getOrCreateDeviceId(context)
+            isRegistering = false
         }
     }
 

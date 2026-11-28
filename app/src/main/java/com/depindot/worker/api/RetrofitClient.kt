@@ -1,6 +1,7 @@
 package com.depindot.worker.api
 
 import com.depindot.worker.BuildConfig
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
@@ -18,7 +19,25 @@ object RetrofitClient {
         level = HttpLoggingInterceptor.Level.BASIC
     }
 
+    /**
+     * Worker token sent on every request. Loaded at app start (DepinDotApp) and
+     * updated by WorkerPrefs when credentials are saved or cleared.
+     */
+    @Volatile
+    var workerToken: String? = null
+
+    private val authInterceptor = Interceptor { chain ->
+        val token = workerToken
+        val request = if (token != null) {
+            chain.request().newBuilder().header("Authorization", "Bearer $token").build()
+        } else {
+            chain.request()
+        }
+        chain.proceed(request)
+    }
+
     private val okHttpClient = OkHttpClient.Builder()
+        .addInterceptor(authInterceptor)
         .addInterceptor(loggingInterceptor)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)

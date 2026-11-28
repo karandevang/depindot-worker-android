@@ -53,10 +53,10 @@ fun DepinDotWorkerApp() {
             Screen.Dashboard -> {
                 DashboardScreen(
                     onLogout = {
-                        // Stop background work, then forget the worker. Keep device_id
-                        // so re-registering maps back to the same worker.
+                        // Stop background work and leave the dashboard. The token is
+                        // kept, so "Start Earning" gets the same worker back.
                         WorkerService.stop(context)
-                        WorkerPrefs.clearWorkerId(context)
+                        WorkerPrefs.signOut(context)
                         currentScreen = Screen.Registration
                     }
                 )

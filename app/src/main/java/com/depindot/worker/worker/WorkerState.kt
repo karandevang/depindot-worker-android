@@ -30,6 +30,9 @@ data class WorkerUiState(
     val totalEarnings: Double = 0.0,
     val earningsLast24h: Double = 0.0,
     val earningsLast7d: Double = 0.0,
+    val pendingEarnings: Double = 0.0, // waiting for other phones to verify
+    val pendingTasks: Int = 0,
+    val rejectedTasks: Int = 0,        // didn't match the agreed answer — not paid
     val rewardPerTask: Double? = null, // null until the server has told us
 ) {
     val isInGreenZone: Boolean get() = isCharging && isWiFiConnected
@@ -40,6 +43,9 @@ data class WorkerUiState(
         totalEarnings = e.total,
         earningsLast24h = e.last_24h,
         earningsLast7d = e.last_7d,
+        pendingEarnings = e.pending,
+        pendingTasks = e.pending_tasks,
+        rejectedTasks = e.rejected_tasks,
         rewardPerTask = e.reward_per_task,
     )
 }

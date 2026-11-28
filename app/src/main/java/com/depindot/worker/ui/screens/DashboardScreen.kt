@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.depindot.worker.api.RetrofitClient
+import com.depindot.worker.data.WorkerAuth
 import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.inference.InferenceResult
 import com.depindot.worker.ui.components.glowEffect
@@ -82,6 +83,8 @@ fun DashboardScreen(onLogout: () -> Unit) {
     // stopped (while it runs, each accepted submit refreshes them).
     LaunchedEffect(workerId) {
         try {
+            // Older installs have no token yet; stats need one
+            if (!WorkerAuth.ensureToken(context)) return@LaunchedEffect
             RetrofitClient.apiService.getWorkerStats(workerId).body()?.earnings
                 ?.let { e -> WorkerState.update { it.withEarnings(e) } }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -181,7 +184,10 @@ fun DashboardScreen(onLogout: () -> Unit) {
             EarningsStats(
                 last24h = state.earningsLast24h,
                 last7d = state.earningsLast7d,
-                tasksLast24h = state.tasksLast24h
+                tasksLast24h = state.tasksLast24h,
+                pending = state.pendingEarnings,
+                pendingTasks = state.pendingTasks,
+                rejectedTasks = state.rejectedTasks
             )
 
             TotalEarningsSummary(state.tasksProcessed, state.totalEarnings)
@@ -489,11 +495,26 @@ fun TaskDetailRow(label: String, value: String, isReward: Boolean = false) {
 }
 
 @Composable
-fun EarningsStats(last24h: Double, last7d: Double, tasksLast24h: Int) {
+fun EarningsStats(
+    last24h: Double,
+    last7d: Double,
+    tasksLast24h: Int,
+    pending: Double,
+    pendingTasks: Int,
+    rejectedTasks: Int
+) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         EarningStatCard(Icons.Default.AttachMoney, "Last 24 hours", formatUsd(last24h), null)
         EarningStatCard(Icons.AutoMirrored.Filled.TrendingUp, "Last 7 days", formatUsd(last7d), null)
         EarningStatCard(Icons.Default.TaskAlt, "Paid tasks (24h)", tasksLast24h.toString(), null)
+        // Paid only once other phones agree with the answer
+        EarningStatCard(
+            Icons.Default.HourglassTop, "Pending verification", formatUsd(pending),
+            "$pendingTasks task${if (pendingTasks == 1) "" else "s"}"
+        )
+        if (rejectedTasks > 0) {
+            EarningStatCard(Icons.Default.Close, "Not paid (didn't match)", rejectedTasks.toString(), null)
+        }
     }
 }
 

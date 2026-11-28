@@ -20,6 +20,7 @@ import com.depindot.worker.MainActivity
 import com.depindot.worker.R
 import com.depindot.worker.api.RetrofitClient
 import com.depindot.worker.api.SubmitResultRequest
+import com.depindot.worker.data.WorkerAuth
 import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.inference.InferenceEngine
 import com.depindot.worker.inference.resultJson
@@ -50,6 +51,7 @@ class WorkerService : Service() {
         private const val ACTION_STOP = "com.depindot.worker.action.STOP"
         private const val CHANNEL_ID = "depindot_worker"
         private const val NOTIFICATION_ID = 1
+        private const val ALERT_NOTIFICATION_ID = 2
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L // re-armed every loop
         private const val MIN_IDLE_BACKOFF_MS = 2_000L
         private const val MAX_IDLE_BACKOFF_MS = 30_000L
@@ -132,8 +134,8 @@ class WorkerService : Service() {
     private suspend fun runLoop() {
         engine.warmup()
         Log.d(TAG, "Task loop: started")
-        WorkerPrefs.getWorkerId(this)?.let { refreshEarnings(it) }
         var lastNotice = ""
+        var earningsLoaded = false
 
         while (scope.isActive) {
             val status = DeviceStatus.read(this)
@@ -145,6 +147,19 @@ class WorkerService : Service() {
                 stopSelf()
                 return
             }
+
+            // Every worker call needs a token. Installs from before tokens get one here.
+            if (!WorkerAuth.ensureToken(this)) {
+                if (WorkerPrefs.getWorkerId(this) == null) {
+                    stopWithAlert("Please open DepinDot and register again")
+                    return
+                }
+                notify("Can't reach the server — retrying")
+                delay(idleBackoffMs)
+                idleBackoffMs = (idleBackoffMs * 2).coerceAtMost(MAX_IDLE_BACKOFF_MS)
+                continue
+            }
+            if (!earningsLoaded) earningsLoaded = refreshEarnings(workerId)
 
             if (!status.isInGreenZone) {
                 if (wakeLock.isHeld) wakeLock.release()
@@ -173,11 +188,42 @@ class WorkerService : Service() {
                     delay(idleBackoffMs)
                     idleBackoffMs = (idleBackoffMs * 2).coerceAtMost(MAX_IDLE_BACKOFF_MS)
                 }
+                // The server no longer accepts our token: forget it and stop
+                Outcome.UNAUTHORIZED -> {
+                    WorkerPrefs.clearCredentials(this)
+                    stopWithAlert("Signed out by the server — open DepinDot to register again")
+                    return
+                }
+                // Reputation fell too low (results kept disagreeing with other phones)
+                Outcome.FLAGGED -> {
+                    stopWithAlert("Paused: too many results didn't match other phones")
+                    return
+                }
             }
         }
     }
 
-    private enum class Outcome { WORKED, NO_TASK, UNREACHABLE }
+    private enum class Outcome { WORKED, NO_TASK, UNREACHABLE, UNAUTHORIZED, FLAGGED }
+
+    /** Stops the service and leaves a dismissible notification saying why. */
+    private fun stopWithAlert(text: String) {
+        Log.d(TAG, "Service: $text")
+        val alert = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_worker)
+            .setContentTitle("DepinDot stopped")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this, 2, Intent(this, MainActivity::class.java),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                )
+            )
+            .setAutoCancel(true)
+            .build()
+        notificationManager.notify(ALERT_NOTIFICATION_ID, alert)
+        stopSelf()
+    }
 
     private var idleBackoffMs = MIN_IDLE_BACKOFF_MS
 
@@ -191,6 +237,10 @@ class WorkerService : Service() {
             Log.d(TAG, "Task fetch: server unreachable — ${e::class.simpleName}: ${e.message}")
             notify("Can't reach the server — retrying")
             return Outcome.UNREACHABLE
+        }
+        when (taskResp.code()) {
+            401 -> return Outcome.UNAUTHORIZED
+            403 -> return Outcome.FLAGGED
         }
         val task = taskResp.body()
         if (!taskResp.isSuccessful || task == null) {
@@ -232,9 +282,10 @@ class WorkerService : Service() {
                 Log.d(TAG, "Submit: failed — ${e::class.simpleName}: ${e.message}")
                 return Outcome.UNREACHABLE
             }
+            if (submitResp.code() == 401) return Outcome.UNAUTHORIZED
             if (submitResp.isSuccessful) {
                 val body = submitResp.body()
-                Log.d(TAG, "Submit: accepted — result_id=${body?.result_id} reward=\$${body?.reward}")
+                Log.d(TAG, "Submit: accepted — result_id=${body?.result_id} verification=${body?.verification}")
                 body?.earnings?.let { e -> WorkerState.update { it.withEarnings(e) } }
             } else {
                 // e.g. 409: the lease expired and the task went to someone else — not paid
@@ -248,14 +299,16 @@ class WorkerService : Service() {
     }
 
     /** Pulls the worker's earnings from the server so the dashboard shows the ledger. */
-    private suspend fun refreshEarnings(workerId: String) {
-        try {
-            val resp = RetrofitClient.apiService.getWorkerStats(workerId)
-            resp.body()?.earnings?.let { e -> WorkerState.update { it.withEarnings(e) } }
+    private suspend fun refreshEarnings(workerId: String): Boolean {
+        return try {
+            val e = RetrofitClient.apiService.getWorkerStats(workerId).body()?.earnings ?: return false
+            WorkerState.update { it.withEarnings(e) }
+            true
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.d(TAG, "Earnings refresh failed — ${e::class.simpleName}: ${e.message}")
+            false
         }
     }
 
