@@ -33,7 +33,8 @@ tasks from a backend server while their device is charging and on WiFi.
 - POST /api/worker/submit-result — submit result (top label as result_data)
 
 ## Known Issues / Active TODOs
-- No task leases: a task taken and never submitted stays "assigned" forever
+- Backend leases tasks (LEASE_TTL_SECONDS, default 60): submit after the
+  lease is reaped returns HTTP 409 — the app logs it but still counts earnings
 - Task loop runs inside the Dashboard composable — no foreground service
 - No ViewModel — state in remember/mutableStateOf (rotation issues)
 - Earnings hardcoded at $0.08/task, also credited for demo tasks
