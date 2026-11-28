@@ -1,12 +1,10 @@
 package com.depindot.worker.ui.screens
 
-import android.content.Context
-import android.content.IntentFilter
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.os.BatteryManager
-import android.util.Base64
-import android.util.Log
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -29,191 +27,55 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.content.Intent
-import com.depindot.worker.api.RetrofitClient
-import com.depindot.worker.api.SubmitResultRequest
-import com.depindot.worker.inference.InferenceEngine
+import androidx.core.content.ContextCompat
+import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.inference.InferenceResult
-import com.depindot.worker.inference.createSyntheticBitmap
 import com.depindot.worker.ui.components.glowEffect
 import com.depindot.worker.ui.theme.DepinDotColors
+import com.depindot.worker.worker.DeviceStatus
+import com.depindot.worker.worker.WorkerService
+import com.depindot.worker.worker.WorkerState
+import com.depindot.worker.worker.with
 import kotlinx.coroutines.delay
-import java.io.ByteArrayOutputStream
-
-private const val TAG = "DepinDot"
 
 // ─── Screen ──────────────────────────────────────────────────────────────────
 
+/**
+ * Shows the worker's state and starts/stops [WorkerService]. The task loop itself
+ * runs in the service, so it keeps going with the screen off or the app closed;
+ * this screen only observes [WorkerState].
+ */
 @Composable
 fun DashboardScreen(onLogout: () -> Unit) {
     val context = LocalContext.current
+    val state by WorkerState.state.collectAsState()
 
-    // Core state
-    var acceptingTasks    by remember { mutableStateOf(false) }
-    var tasksProcessed    by remember { mutableStateOf(0) }
-    var totalEarnings     by remember { mutableStateOf(0.0) }
-    var isProcessingTask  by remember { mutableStateOf(false) }
-    var currentTaskId     by remember { mutableStateOf<String?>(null) }
+    val workerId = remember { WorkerPrefs.getWorkerId(context) ?: "UNKNOWN" }
 
-    // Inference result state
-    var lastResult        by remember { mutableStateOf<InferenceResult?>(null) }
-    var currentTaskType   by remember { mutableStateOf("image_classification") }
-    var isDemoMode        by remember { mutableStateOf(false) }
+    // Android 13+: ask to show the status notification, then start either way
+    // (the service still runs if the user says no; the notification is just hidden).
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { WorkerService.start(context) }
 
-    // Green Zone
-    var batteryPercent    by remember { mutableStateOf(0) }
-    var isCharging        by remember { mutableStateOf(false) }
-    var isWiFiConnected   by remember { mutableStateOf(false) }
-
-    val workerId = remember {
-        context.getSharedPreferences("DepinDot", Context.MODE_PRIVATE)
-            .getString("worker_id", null) ?: "UNKNOWN"
+    fun startWorker() {
+        val needsAsk = Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        if (needsAsk) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else WorkerService.start(context)
     }
 
-    // InferenceEngine lifecycle tied to this composable
-    val inferenceEngine = remember { InferenceEngine(context) }
-    DisposableEffect(Unit) {
-        onDispose { inferenceEngine.close() }
-    }
-
-    // Pre-load the TFLite model on IO as soon as the screen appears so the
-    // first task dispatch has zero model-loading latency.
-    LaunchedEffect(Unit) {
-        Log.d(TAG, "Dashboard ready — pre-loading TFLite model")
-        inferenceEngine.warmup()
-        Log.d(TAG, "TFLite model warm, ready to accept tasks")
-    }
-
-    // ── Green Zone polling ────────────────────────────────────────────────────
+    // Keep the Green Zone card live even while the service is stopped
+    // (when it runs, the service updates the same fields).
     LaunchedEffect(Unit) {
         while (true) {
-            val batteryStatus = context.registerReceiver(
-                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            )
-            val level = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-            batteryPercent = if (level >= 0 && scale > 0) (level * 100 / scale) else 0
-
-            val status = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-            isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                    status == BatteryManager.BATTERY_STATUS_FULL
-
-            isWiFiConnected = isConnectedToWiFi(context)
-            delay(2000)
+            WorkerState.update { it.with(DeviceStatus.read(context)) }
+            delay(2_000)
         }
     }
 
-    // ── Task processing loop ──────────────────────────────────────────────────
-    LaunchedEffect(acceptingTasks) {
-        if (acceptingTasks) {
-            Log.d(TAG, "Task loop: started (worker=$workerId)")
-        } else {
-            Log.d(TAG, "Task loop: stopped")
-        }
-
-        while (acceptingTasks) {
-            if (isCharging && isWiFiConnected && !isProcessingTask) {
-                isProcessingTask = true
-                isDemoMode = false
-
-                try {
-                    // 1. Try to fetch a real task from the server
-                    Log.d(TAG, "Task fetch: attempting (worker=$workerId)")
-                    val taskResp = try {
-                        RetrofitClient.apiService.getNextTask(workerId)
-                    } catch (e: Exception) {
-                        Log.d(TAG, "Task fetch: server unreachable — ${e::class.simpleName}: ${e.message}")
-                        null
-                    }
-
-                    val taskId: String
-                    val imageBytes: ByteArray
-
-                    if (taskResp?.isSuccessful == true && taskResp.body() != null) {
-                        val task = taskResp.body()!!
-                        taskId = task.task_id
-                        currentTaskId = taskId
-                        currentTaskType = task.model_type
-                        Log.d(TAG, "Task fetch: success — task_id=$taskId type=${task.model_type}")
-
-                        // task_data is Base64-encoded image bytes from the server
-                        imageBytes = try {
-                            Base64.decode(task.task_data, Base64.DEFAULT).also {
-                                Log.d(TAG, "Task fetch: decoded ${it.size} bytes of image data")
-                            }
-                        } catch (e: Exception) {
-                            Log.d(TAG, "Task fetch: Base64 decode failed (${e.message}), using synthetic image")
-                            syntheticImageBytes()
-                        }
-                    } else {
-                        val code = taskResp?.code() ?: 0
-                        Log.d(TAG, "Task fetch: no task available (HTTP $code) — switching to demo mode")
-                        isDemoMode = true
-                        taskId = "DEMO-${System.currentTimeMillis() % 100_000}"
-                        currentTaskId = taskId
-                        currentTaskType = "image_classification"
-                        imageBytes = syntheticImageBytes()
-                        Log.d(TAG, "Task fetch: demo task_id=$taskId, synthetic image ready")
-                    }
-
-                    // 2. Run TFLite inference (model loading: IO, inference: Default — never blocks UI)
-                    Log.d(TAG, "Inference: starting for task=$taskId")
-                    val result = inferenceEngine.classify(imageBytes)
-                    Log.d(TAG, "Inference: done — \"${result.label}\" ${(result.confidence * 100).toInt()}% in ${result.inferenceTimeMs}ms")
-                    lastResult = result
-
-                    // 3. Submit result to server (best-effort; never throws to the outer loop)
-                    if (!isDemoMode) {
-                        Log.d(TAG, "Submit: attempting task=$taskId result=\"${result.label}\"")
-                        try {
-                            val submitResp = RetrofitClient.apiService.submitResult(
-                                SubmitResultRequest(
-                                    task_id = taskId,
-                                    worker_id = workerId,
-                                    result_data = result.label
-                                )
-                            )
-                            if (submitResp.isSuccessful) {
-                                Log.d(TAG, "Submit: accepted — result_id=${submitResp.body()?.result_id}")
-                            } else {
-                                Log.d(TAG, "Submit: rejected — HTTP ${submitResp.code()}")
-                            }
-                        } catch (e: Exception) {
-                            Log.d(TAG, "Submit: failed — ${e::class.simpleName}: ${e.message}")
-                        }
-                    } else {
-                        Log.d(TAG, "Submit: skipped (demo mode)")
-                    }
-
-                    // 4. Count the task and update earnings
-                    tasksProcessed++
-                    totalEarnings += 0.08
-                    Log.d(TAG, "Earnings: tasks=$tasksProcessed total=\$${String.format("%.2f", totalEarnings)}")
-
-                    // 5. Keep the result visible for 4 seconds
-                    delay(4_000)
-                    lastResult = null
-
-                } catch (e: Exception) {
-                    Log.e(TAG, "Task error: ${e::class.simpleName}: ${e.message}")
-                } finally {
-                    isProcessingTask = false
-                }
-
-                delay(1_000) // brief pause between tasks
-            } else {
-                if (!isCharging)      Log.d(TAG, "Task loop: waiting — not charging")
-                if (!isWiFiConnected) Log.d(TAG, "Task loop: waiting — no WiFi")
-                delay(2_000)
-            }
-        }
-
-        // Clean up when toggle is turned off
-        isProcessingTask = false
-        lastResult = null
-    }
-
-    val isInGreenZone = isCharging && isWiFiConnected
+    val acceptingTasks = state.running
 
     // ── UI ────────────────────────────────────────────────────────────────────
     Box(
@@ -270,25 +132,25 @@ fun DashboardScreen(onLogout: () -> Unit) {
                 }
             }
 
-            GreenZoneCard(batteryPercent, isCharging, isWiFiConnected)
+            GreenZoneCard(state.batteryPercent, state.isCharging, state.isWiFiConnected)
 
             AcceptTasksToggle(
                 acceptingTasks = acceptingTasks,
-                isInGreenZone = isInGreenZone,
-                onToggle = { acceptingTasks = it }
+                isInGreenZone = state.isInGreenZone,
+                onToggle = { on -> if (on) startWorker() else WorkerService.stop(context) }
             )
 
             // Task card — visible while processing or while showing a result
             AnimatedVisibility(
-                visible = acceptingTasks && (isProcessingTask || lastResult != null),
+                visible = acceptingTasks && (state.isProcessingTask || state.lastResult != null),
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
                 TaskProcessingCard(
-                    taskId = currentTaskId,
-                    taskType = currentTaskType,
-                    inferenceResult = lastResult,
-                    isDemoMode = isDemoMode
+                    taskId = state.currentTaskId,
+                    taskType = state.currentTaskType,
+                    inferenceResult = state.lastResult,
+                    isDemoMode = state.isDemoMode
                 )
             }
 
@@ -300,12 +162,12 @@ fun DashboardScreen(onLogout: () -> Unit) {
             )
 
             EarningsStats(
-                todayEarnings = totalEarnings,
-                weekEarnings = totalEarnings * 7,
-                activeTime = "${tasksProcessed / 10}h ${(tasksProcessed % 10) * 6}m"
+                todayEarnings = state.totalEarnings,
+                weekEarnings = state.totalEarnings * 7,
+                activeTime = "${state.tasksProcessed / 10}h ${(state.tasksProcessed % 10) * 6}m"
             )
 
-            TotalEarningsSummary(tasksProcessed, totalEarnings.toFloat())
+            TotalEarningsSummary(state.tasksProcessed, state.totalEarnings.toFloat())
 
             OutlinedButton(
                 onClick = onLogout,
@@ -328,21 +190,6 @@ fun DashboardScreen(onLogout: () -> Unit) {
     }
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-fun isConnectedToWiFi(context: Context): Boolean {
-    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
-    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-}
-
-/** Encodes a synthetic bitmap to JPEG bytes for demo inference. */
-fun syntheticImageBytes(): ByteArray {
-    val bmp = createSyntheticBitmap()
-    val stream = ByteArrayOutputStream()
-    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, stream)
-    return stream.toByteArray()
-}
 
 // ─── Components ──────────────────────────────────────────────────────────────
 

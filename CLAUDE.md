@@ -17,8 +17,17 @@ tasks from a backend server while their device is charging and on WiFi.
 - Registration: DPN-XXXXXXXXX device ID generated once per install;
   calls register and saves worker_id (data/WorkerPrefs.kt). Skipped on
   launch when a worker_id is saved; logout clears it.
-- Dashboard: monitors battery/WiFi, shows earnings, runs task loop
-  (falls back to demo mode when the server has no task)
+- Dashboard: shows Green Zone, earnings and the current task; the
+  "Accept Tasks" toggle starts/stops WorkerService. It only observes
+  WorkerState (worker/WorkerState.kt), so state survives rotation.
+
+## Background worker (worker/)
+- WorkerService: foreground service (type specialUse) that runs the task
+  loop with the screen off or the app closed; persistent notification with
+  a Stop action; START_STICKY
+- Takes tasks only in the Green Zone (charging + WiFi); holds a partial
+  wake lock only while in the Green Zone
+- Falls back to demo inference when the server has no task
 
 ## Backend
 - Go (Gin + GORM) + PostgreSQL, separate repo at
@@ -35,9 +44,8 @@ tasks from a backend server while their device is charging and on WiFi.
 ## Known Issues / Active TODOs
 - Backend leases tasks (LEASE_TTL_SECONDS, default 60): submit after the
   lease is reaped returns HTTP 409 — the app logs it but still counts earnings
-- Task loop runs inside the Dashboard composable — no foreground service
-- No ViewModel — state in remember/mutableStateOf (rotation issues)
-- Earnings hardcoded at $0.08/task, also credited for demo tasks
+- Earnings hardcoded at $0.08/task, also credited for demo tasks, and
+  kept in memory only (reset when the process dies)
 - Confidence shows >100%: model outputs raw scores, not probabilities
 
 ## Supported Task Types (inference)

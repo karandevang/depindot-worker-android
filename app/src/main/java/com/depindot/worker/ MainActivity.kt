@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.depindot.worker.data.WorkerPrefs
+import com.depindot.worker.worker.WorkerService
 import com.depindot.worker.ui.screens.DashboardScreen
 import com.depindot.worker.ui.screens.RegistrationScreen
 import com.depindot.worker.ui.theme.DepinDotColors
@@ -52,7 +53,9 @@ fun DepinDotWorkerApp() {
             Screen.Dashboard -> {
                 DashboardScreen(
                     onLogout = {
-                        // Keep device_id so re-registering maps back to the same worker
+                        // Stop background work, then forget the worker. Keep device_id
+                        // so re-registering maps back to the same worker.
+                        WorkerService.stop(context)
                         WorkerPrefs.clearWorkerId(context)
                         currentScreen = Screen.Registration
                     }
