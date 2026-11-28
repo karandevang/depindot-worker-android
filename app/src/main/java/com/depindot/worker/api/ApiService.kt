@@ -47,7 +47,9 @@ interface ApiService {
 
     @GET("api/worker/next-task")
     suspend fun getNextTask(
-        @Query("worker_id") workerId: String
+        @Query("worker_id") workerId: String,
+        // Only ask for task types InferenceEngine can run
+        @Query("model_types") modelTypes: String = "image_classification"
     ): Response<TaskResponse>
 
     @POST("api/worker/submit-result")

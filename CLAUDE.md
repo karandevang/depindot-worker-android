@@ -14,21 +14,30 @@ tasks from a backend server while their device is charging and on WiFi.
 - TensorFlow Lite for on-device AI inference
 
 ## Current Screens
-- Registration: generates DPN-XXXXXXXXX device ID, stores worker_id 
-  in SharedPreferences
+- Registration: DPN-XXXXXXXXX device ID generated once per install;
+  calls register and saves worker_id (data/WorkerPrefs.kt). Skipped on
+  launch when a worker_id is saved; logout clears it.
 - Dashboard: monitors battery/WiFi, shows earnings, runs task loop
+  (falls back to demo mode when the server has no task)
 
-## API Endpoints (backend at http://10.0.2.2:8080 for emulator)
+## Backend
+- Go (Gin + GORM) + PostgreSQL, separate repo at
+  C:\Users\karan\OneDrive\Desktop\depindot (github.com/karandevang/depindot-backend)
+- Server address is set in local.properties (not committed):
+  depindot.serverUrl=http://<laptop-wifi-ip>:8080/  (default http://10.0.2.2:8080/)
+- Debug builds allow cleartext HTTP to any host (src/debug/res/xml)
+
+## API Endpoints
 - POST /api/worker/register — register device
-- GET  /api/worker/next-task — fetch next task
-- POST /api/worker/submit-result — submit result
+- GET  /api/worker/next-task?worker_id=&model_types=image_classification
+- POST /api/worker/submit-result — submit result (top label as result_data)
 
 ## Known Issues / Active TODOs
-- Task fetching is commented out — currently simulated with delays
-- Hardcoded emulator IP in RetrofitClient.kt (needs updating for 
-  real devices)
+- No task leases: a task taken and never submitted stays "assigned" forever
+- Task loop runs inside the Dashboard composable — no foreground service
 - No ViewModel — state in remember/mutableStateOf (rotation issues)
-- Earnings hardcoded at $0.08/task with static percentage changes
+- Earnings hardcoded at $0.08/task, also credited for demo tasks
+- Confidence shows >100%: model outputs raw scores, not probabilities
 
 ## Supported Task Types (inference)
 - image_classification (MobileNetV3 Small via TFLite)

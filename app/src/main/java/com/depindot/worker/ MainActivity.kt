@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.ui.screens.DashboardScreen
 import com.depindot.worker.ui.screens.RegistrationScreen
 import com.depindot.worker.ui.theme.DepinDotColors
@@ -27,7 +29,13 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun DepinDotWorkerApp() {
-    var currentScreen by remember { mutableStateOf<Screen>(Screen.Registration) }
+    val context = LocalContext.current
+    // Already registered on a previous launch? Go straight to the dashboard.
+    var currentScreen by remember {
+        mutableStateOf<Screen>(
+            if (WorkerPrefs.getWorkerId(context) != null) Screen.Dashboard else Screen.Registration
+        )
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -44,6 +52,8 @@ fun DepinDotWorkerApp() {
             Screen.Dashboard -> {
                 DashboardScreen(
                     onLogout = {
+                        // Keep device_id so re-registering maps back to the same worker
+                        WorkerPrefs.clearWorkerId(context)
                         currentScreen = Screen.Registration
                     }
                 )

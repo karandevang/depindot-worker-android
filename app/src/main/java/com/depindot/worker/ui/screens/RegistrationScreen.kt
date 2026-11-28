@@ -19,17 +19,57 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.util.Log
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import com.depindot.worker.api.RegisterRequest
+import com.depindot.worker.api.RetrofitClient
+import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.ui.components.glowEffect
 import com.depindot.worker.ui.theme.DepinDotColors
+import kotlinx.coroutines.launch
+
+private const val TAG = "DepinDot"
+private val ErrorRed = Color(0xFFFF5252)
 
 @Composable
 fun RegistrationScreen(
     onStartEarning: () -> Unit
 ) {
-    val deviceId = remember {
-        "DPN-" + List(9) {
-            ('A'..'Z').random()
-        }.joinToString("")
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // Generated once per install and reused, so the backend recognises this phone
+    val deviceId = remember { WorkerPrefs.getOrCreateDeviceId(context) }
+    var isRegistering by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    fun register() {
+        if (isRegistering) return
+        isRegistering = true
+        errorText = null
+        scope.launch {
+            try {
+                Log.d(TAG, "Register: device_id=$deviceId server=${RetrofitClient.BASE_URL}")
+                val resp = RetrofitClient.apiService.registerWorker(RegisterRequest(deviceId))
+                val workerId = resp.body()?.worker_id
+                if (resp.isSuccessful && !workerId.isNullOrBlank()) {
+                    WorkerPrefs.saveWorkerId(context, workerId)
+                    Log.d(TAG, "Register: success worker_id=$workerId (HTTP ${resp.code()})")
+                    onStartEarning()
+                } else {
+                    Log.d(TAG, "Register: rejected HTTP ${resp.code()}")
+                    errorText = "Registration failed (HTTP ${resp.code()}). Try again."
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Register: failed ${e::class.simpleName}: ${e.message}")
+                errorText = "Can't reach server at ${RetrofitClient.BASE_URL}\n" +
+                    "Check the backend is running and on the same WiFi."
+            } finally {
+                isRegistering = false
+            }
+        }
     }
 
     // Animations
@@ -159,8 +199,21 @@ fun RegistrationScreen(
             Spacer(modifier = Modifier.height(40.dp))
 
             // Start Earning Button
+            errorText?.let {
+                Text(
+                    text = it,
+                    fontSize = 13.sp,
+                    color = ErrorRed,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp)
+                )
+            }
+
             Button(
-                onClick = onStartEarning,
+                onClick = { register() },
+                enabled = !isRegistering,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(56.dp)
@@ -168,11 +221,13 @@ fun RegistrationScreen(
                 shape = RoundedCornerShape(28.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = DepinDotColors.NeonGreen,
-                    contentColor = DepinDotColors.Black
+                    contentColor = DepinDotColors.Black,
+                    disabledContainerColor = DepinDotColors.NeonGreenDark,
+                    disabledContentColor = DepinDotColors.Black
                 )
             ) {
                 Text(
-                    text = "Start Earning",
+                    text = if (isRegistering) "Connecting…" else "Start Earning",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
