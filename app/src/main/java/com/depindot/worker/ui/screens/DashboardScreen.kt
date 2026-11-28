@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.depindot.worker.api.RetrofitClient
 import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.inference.InferenceResult
 import com.depindot.worker.ui.components.glowEffect
@@ -35,6 +37,7 @@ import com.depindot.worker.ui.theme.DepinDotColors
 import com.depindot.worker.worker.DeviceStatus
 import com.depindot.worker.worker.WorkerService
 import com.depindot.worker.worker.WorkerState
+import com.depindot.worker.worker.formatUsd
 import com.depindot.worker.worker.with
 import kotlinx.coroutines.delay
 
@@ -72,6 +75,19 @@ fun DashboardScreen(onLogout: () -> Unit) {
         while (true) {
             WorkerState.update { it.with(DeviceStatus.read(context)) }
             delay(2_000)
+        }
+    }
+
+    // Load earnings from the server's ledger on open, even when the worker is
+    // stopped (while it runs, each accepted submit refreshes them).
+    LaunchedEffect(workerId) {
+        try {
+            RetrofitClient.apiService.getWorkerStats(workerId).body()?.earnings
+                ?.let { e -> WorkerState.update { it.withEarnings(e) } }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.d("DepinDot", "Dashboard: earnings load failed — ${e.message}")
         }
     }
 
@@ -150,7 +166,7 @@ fun DashboardScreen(onLogout: () -> Unit) {
                     taskId = state.currentTaskId,
                     taskType = state.currentTaskType,
                     inferenceResult = state.lastResult,
-                    isDemoMode = state.isDemoMode
+                    rewardPerTask = state.rewardPerTask
                 )
             }
 
@@ -161,13 +177,14 @@ fun DashboardScreen(onLogout: () -> Unit) {
                 color = DepinDotColors.White
             )
 
+            // All figures come from the server's ledger (see WorkerState.withEarnings)
             EarningsStats(
-                todayEarnings = state.totalEarnings,
-                weekEarnings = state.totalEarnings * 7,
-                activeTime = "${state.tasksProcessed / 10}h ${(state.tasksProcessed % 10) * 6}m"
+                last24h = state.earningsLast24h,
+                last7d = state.earningsLast7d,
+                tasksLast24h = state.tasksLast24h
             )
 
-            TotalEarningsSummary(state.tasksProcessed, state.totalEarnings.toFloat())
+            TotalEarningsSummary(state.tasksProcessed, state.totalEarnings)
 
             OutlinedButton(
                 onClick = onLogout,
@@ -324,7 +341,7 @@ fun TaskProcessingCard(
     taskId: String?,
     taskType: String,
     inferenceResult: InferenceResult?,
-    isDemoMode: Boolean
+    rewardPerTask: Double?
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "progress")
     val progress by infiniteTransition.animateFloat(
@@ -345,21 +362,6 @@ fun TaskProcessingCard(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Processing Task", fontSize = 14.sp, color = DepinDotColors.Gray400)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (isDemoMode) {
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = DepinDotColors.NeonGreen.copy(alpha = 0.15f)
-                        ) {
-                            Text(
-                                text = "DEMO",
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = DepinDotColors.NeonGreen,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
                     Text(
                         text = "ACTIVE",
                         fontSize = 12.sp,
@@ -380,7 +382,7 @@ fun TaskProcessingCard(
                     .joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
             )
             Spacer(modifier = Modifier.height(12.dp))
-            TaskDetailRow("Reward", "+\$0.08", isReward = true)
+            TaskDetailRow("Reward", rewardPerTask?.let { "+${formatUsd(it)}" } ?: "--", isReward = true)
 
             Spacer(modifier = Modifier.height(20.dp))
 
@@ -418,7 +420,23 @@ fun TaskProcessingCard(
                                         color = DepinDotColors.NeonGreen
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(4.dp))
+                                // Runners-up from the top-3 probabilities
+                                result.top.drop(1).forEach { alt ->
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(alt.label, fontSize = 13.sp, color = DepinDotColors.Gray300, modifier = Modifier.weight(1f))
+                                        Text(
+                                            "${(alt.score * 100).toInt()}%",
+                                            fontSize = 13.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = DepinDotColors.Gray400
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
                                     text = "${result.inferenceTimeMs}ms · MobileNetV3-Small · on-device",
                                     fontSize = 11.sp,
@@ -471,11 +489,11 @@ fun TaskDetailRow(label: String, value: String, isReward: Boolean = false) {
 }
 
 @Composable
-fun EarningsStats(todayEarnings: Double, weekEarnings: Double, activeTime: String) {
+fun EarningsStats(last24h: Double, last7d: Double, tasksLast24h: Int) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        EarningStatCard(Icons.Default.AttachMoney, "Today", "${"%.2f".format(todayEarnings)}", "+8.2%")
-        EarningStatCard(Icons.Default.TrendingUp, "This Week", "${"%.2f".format(weekEarnings)}", "+15.3%")
-        EarningStatCard(Icons.Default.Schedule, "Active Time", activeTime, null)
+        EarningStatCard(Icons.Default.AttachMoney, "Last 24 hours", formatUsd(last24h), null)
+        EarningStatCard(Icons.AutoMirrored.Filled.TrendingUp, "Last 7 days", formatUsd(last7d), null)
+        EarningStatCard(Icons.Default.TaskAlt, "Paid tasks (24h)", tasksLast24h.toString(), null)
     }
 }
 
@@ -512,7 +530,7 @@ fun EarningStatCard(icon: ImageVector, label: String, value: String, change: Str
 }
 
 @Composable
-fun TotalEarningsSummary(tasksProcessed: Int, earnings: Float) {
+fun TotalEarningsSummary(tasksProcessed: Int, earnings: Double) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -523,12 +541,12 @@ fun TotalEarningsSummary(tasksProcessed: Int, earnings: Float) {
             modifier = Modifier.padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("Total Tasks Processed", fontSize = 14.sp, color = DepinDotColors.Gray400)
+            Text("Total Paid Tasks", fontSize = 14.sp, color = DepinDotColors.Gray400)
             Spacer(modifier = Modifier.height(8.dp))
             Text(tasksProcessed.toString(), fontSize = 48.sp, fontWeight = FontWeight.Bold, color = DepinDotColors.White)
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "\$${String.format("%.2f", earnings)} Earned",
+                text = "${formatUsd(earnings)} Earned",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = DepinDotColors.NeonGreen

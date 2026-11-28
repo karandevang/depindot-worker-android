@@ -22,6 +22,7 @@ import com.depindot.worker.api.RetrofitClient
 import com.depindot.worker.api.SubmitResultRequest
 import com.depindot.worker.data.WorkerPrefs
 import com.depindot.worker.inference.InferenceEngine
+import com.depindot.worker.inference.resultJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,7 +51,8 @@ class WorkerService : Service() {
         private const val CHANNEL_ID = "depindot_worker"
         private const val NOTIFICATION_ID = 1
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L // re-armed every loop
-        const val REWARD_PER_TASK = 0.08
+        private const val MIN_IDLE_BACKOFF_MS = 2_000L
+        private const val MAX_IDLE_BACKOFF_MS = 30_000L
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, WorkerService::class.java))
@@ -130,6 +132,7 @@ class WorkerService : Service() {
     private suspend fun runLoop() {
         engine.warmup()
         Log.d(TAG, "Task loop: started")
+        WorkerPrefs.getWorkerId(this)?.let { refreshEarnings(it) }
         var lastNotice = ""
 
         while (scope.isActive) {
@@ -161,89 +164,105 @@ class WorkerService : Service() {
 
             wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
             lastNotice = ""
-            processOneTask(workerId)
-            delay(1_000) // brief pause between tasks
+            when (processOneTask(workerId)) {
+                // Work available: go straight to the next task, no pause
+                Outcome.WORKED -> idleBackoffMs = MIN_IDLE_BACKOFF_MS
+                // Nothing to do (or server down): wait, doubling up to 30 s, instead of
+                // burning battery on demo inference every second
+                Outcome.NO_TASK, Outcome.UNREACHABLE -> {
+                    delay(idleBackoffMs)
+                    idleBackoffMs = (idleBackoffMs * 2).coerceAtMost(MAX_IDLE_BACKOFF_MS)
+                }
+            }
         }
     }
 
-    private suspend fun processOneTask(workerId: String) {
-        WorkerState.update { it.copy(isProcessingTask = true, isDemoMode = false) }
-        try {
-            // 1. Fetch a real task, or fall back to a demo task
-            Log.d(TAG, "Task fetch: attempting (worker=$workerId)")
-            val taskResp = try {
-                RetrofitClient.apiService.getNextTask(workerId)
-            } catch (e: Exception) {
-                Log.d(TAG, "Task fetch: server unreachable — ${e::class.simpleName}: ${e.message}")
-                null
-            }
+    private enum class Outcome { WORKED, NO_TASK, UNREACHABLE }
 
-            val taskId: String
-            val taskType: String
-            val imageBytes: ByteArray
-            val task = taskResp?.body()
-            val isDemo = !(taskResp?.isSuccessful == true && task != null)
+    private var idleBackoffMs = MIN_IDLE_BACKOFF_MS
 
-            if (!isDemo && task != null) {
-                taskId = task.task_id
-                taskType = task.model_type
-                Log.d(TAG, "Task fetch: success — task_id=$taskId type=$taskType")
-                imageBytes = try {
-                    Base64.decode(task.task_data, Base64.DEFAULT)
-                } catch (e: Exception) {
-                    Log.d(TAG, "Task fetch: Base64 decode failed (${e.message}), using synthetic image")
-                    syntheticImageBytes()
-                }
-            } else {
-                Log.d(TAG, "Task fetch: no task available (HTTP ${taskResp?.code() ?: 0}) — demo mode")
-                taskId = "DEMO-${System.currentTimeMillis() % 100_000}"
-                taskType = "image_classification"
-                imageBytes = syntheticImageBytes()
-            }
-            WorkerState.update {
-                it.copy(currentTaskId = taskId, currentTaskType = taskType, isDemoMode = isDemo)
-            }
-            notify(if (isDemo) "No tasks queued — running demo inference" else "Processing task ${taskId.take(8)}…")
-
-            // 2. On-device inference (InferenceEngine keeps it off the main thread)
-            val result = engine.classify(imageBytes)
-            Log.d(TAG, "Inference: done — \"${result.label}\" in ${result.inferenceTimeMs}ms")
-            WorkerState.update { it.copy(lastResult = result) }
-
-            // 3. Submit the result (real tasks only; never throws to the loop)
-            if (!isDemo) {
-                try {
-                    val submitResp = RetrofitClient.apiService.submitResult(
-                        SubmitResultRequest(task_id = taskId, worker_id = workerId, result_data = result.label)
-                    )
-                    if (submitResp.isSuccessful) {
-                        Log.d(TAG, "Submit: accepted — result_id=${submitResp.body()?.result_id}")
-                    } else {
-                        Log.d(TAG, "Submit: rejected — HTTP ${submitResp.code()}")
-                    }
-                } catch (e: Exception) {
-                    Log.d(TAG, "Submit: failed — ${e::class.simpleName}: ${e.message}")
-                }
-            }
-
-            // 4. Count the task and update earnings
-            val state = WorkerState.state.value
-            val tasks = state.tasksProcessed + 1
-            val earnings = state.totalEarnings + REWARD_PER_TASK
-            WorkerState.update { it.copy(tasksProcessed = tasks, totalEarnings = earnings) }
-            Log.d(TAG, "Earnings: tasks=$tasks total=\$${String.format("%.2f", earnings)}")
-            notify("$tasks task${if (tasks == 1) "" else "s"} done · \$${String.format("%.2f", earnings)} earned")
-
-            // 5. Keep the result visible on the dashboard for a moment
-            delay(4_000)
-            WorkerState.update { it.copy(lastResult = null) }
+    private suspend fun processOneTask(workerId: String): Outcome {
+        // 1. Fetch a task
+        val taskResp = try {
+            RetrofitClient.apiService.getNextTask(workerId)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Task error: ${e::class.simpleName}: ${e.message}")
+            Log.d(TAG, "Task fetch: server unreachable — ${e::class.simpleName}: ${e.message}")
+            notify("Can't reach the server — retrying")
+            return Outcome.UNREACHABLE
+        }
+        val task = taskResp.body()
+        if (!taskResp.isSuccessful || task == null) {
+            if (idleBackoffMs == MIN_IDLE_BACKOFF_MS) Log.d(TAG, "Task fetch: no task available (HTTP ${taskResp.code()})")
+            notify(earningsNotice("Waiting for tasks"))
+            return Outcome.NO_TASK
+        }
+
+        Log.d(TAG, "Task fetch: success — task_id=${task.task_id} type=${task.model_type}")
+        WorkerState.update {
+            it.copy(isProcessingTask = true, currentTaskId = task.task_id, currentTaskType = task.model_type)
+        }
+        try {
+            val imageBytes = try {
+                Base64.decode(task.task_data, Base64.DEFAULT)
+            } catch (e: IllegalArgumentException) {
+                null
+            }
+
+            // 2. On-device inference (InferenceEngine keeps it off the main thread)
+            val result = imageBytes?.let { engine.classify(it) }
+            if (result == null || !result.validInput) {
+                // Don't submit a guess. The lease expires and the backend requeues the
+                // task. TODO: report bad input so the task can be failed, not retried.
+                Log.d(TAG, "Task ${task.task_id}: task_data is not a decodable image — skipping")
+                return Outcome.WORKED
+            }
+            Log.d(TAG, "Inference: done — \"${result.label}\" ${(result.confidence * 100).toInt()}% in ${result.inferenceTimeMs}ms")
+            WorkerState.update { it.copy(lastResult = result) }
+
+            // 3. Submit label + top-3 probabilities; the server credits earnings
+            val submitResp = try {
+                RetrofitClient.apiService.submitResult(
+                    SubmitResultRequest(task_id = task.task_id, worker_id = workerId, result_data = resultJson(result.top))
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d(TAG, "Submit: failed — ${e::class.simpleName}: ${e.message}")
+                return Outcome.UNREACHABLE
+            }
+            if (submitResp.isSuccessful) {
+                val body = submitResp.body()
+                Log.d(TAG, "Submit: accepted — result_id=${body?.result_id} reward=\$${body?.reward}")
+                body?.earnings?.let { e -> WorkerState.update { it.withEarnings(e) } }
+            } else {
+                // e.g. 409: the lease expired and the task went to someone else — not paid
+                Log.d(TAG, "Submit: rejected — HTTP ${submitResp.code()}")
+            }
+            notify(earningsNotice("Working"))
+            return Outcome.WORKED
         } finally {
             WorkerState.update { it.copy(isProcessingTask = false) }
         }
+    }
+
+    /** Pulls the worker's earnings from the server so the dashboard shows the ledger. */
+    private suspend fun refreshEarnings(workerId: String) {
+        try {
+            val resp = RetrofitClient.apiService.getWorkerStats(workerId)
+            resp.body()?.earnings?.let { e -> WorkerState.update { it.withEarnings(e) } }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "Earnings refresh failed — ${e::class.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun earningsNotice(prefix: String): String {
+        val s = WorkerState.state.value
+        val tasks = s.tasksProcessed
+        return "$prefix · $tasks paid task${if (tasks == 1) "" else "s"} · ${formatUsd(s.totalEarnings)} earned"
     }
 
     // ── Notification ─────────────────────────────────────────────────────────

@@ -27,7 +27,26 @@ tasks from a backend server while their device is charging and on WiFi.
   a Stop action; START_STICKY
 - Takes tasks only in the Green Zone (charging + WiFi); holds a partial
   wake lock only while in the Green Zone
-- Falls back to demo inference when the server has no task
+- Fetches the next task immediately after each submit; when the queue is
+  empty or the server is unreachable it backs off 2s → 30s (no demo inference)
+- Undecodable task images are skipped, never answered with a guess
+
+## Inference
+- InferenceEngine scores all classes; inference/Scores.kt applies softmax
+  (the bundled model outputs logits) and keeps the top 3
+- result_data sent to the backend is JSON:
+  {"label":"…","confidence":0.41,"top":[{"label":"…","score":0.41},…]}
+
+## Earnings
+- Server-side ledger only: each accepted result stores reward_micros
+  (WORKER_REWARD_PER_TASK, default $0.08); the app shows the server's
+  totals from submit-result and GET /api/worker/:id/stats
+- Use formatUsd() for money so sub-cent rewards don't show as $0.00
+
+## Testing
+- Unit tests: run Gradle with Android Studio's JDK 21 — Gradle 8.11 fails
+  on JDK 24 with "Type T not present":
+  JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew testDebugUnitTest
 
 ## Backend
 - Go (Gin + GORM) + PostgreSQL, separate repo at
@@ -39,14 +58,17 @@ tasks from a backend server while their device is charging and on WiFi.
 ## API Endpoints
 - POST /api/worker/register — register device
 - GET  /api/worker/next-task?worker_id=&model_types=image_classification
-- POST /api/worker/submit-result — submit result (top label as result_data)
+- POST /api/worker/submit-result — submit result JSON; returns earnings
+- GET  /api/worker/:id/stats — includes the earnings block
 
 ## Known Issues / Active TODOs
-- Backend leases tasks (LEASE_TTL_SECONDS, default 60): submit after the
-  lease is reaped returns HTTP 409 — the app logs it but still counts earnings
-- Earnings hardcoded at $0.08/task, also credited for demo tasks, and
-  kept in memory only (reset when the process dies)
-- Confidence shows >100%: model outputs raw scores, not probabilities
+- No auth: worker_id is the only credential; POST /api/tasks is open
+- Rewards are credited on submit, not after verification (verification
+  is still a placeholder in the backend)
+- Backend leases tasks (LEASE_TTL_SECONDS, default 60): a submit after the
+  lease is reaped gets HTTP 409 and is not paid
+- Bad task images are skipped but not reported, so they get retried by
+  other workers until someone reports them
 
 ## Supported Task Types (inference)
 - image_classification (MobileNetV3 Small via TFLite)

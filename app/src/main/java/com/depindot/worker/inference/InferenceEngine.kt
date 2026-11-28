@@ -3,8 +3,6 @@ package com.depindot.worker.inference
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,8 +15,11 @@ private const val MODEL_FILE = "mobilenet_v3_small.tflite"
 
 data class InferenceResult(
     val label: String,
-    val confidence: Float,   // 0..1
-    val inferenceTimeMs: Long
+    val confidence: Float,   // probability 0..1 of the top label
+    val inferenceTimeMs: Long,
+    val top: List<LabelScore> = emptyList(),  // top 3 labels with probabilities
+    /** False when the input couldn't be decoded as an image — don't submit it. */
+    val validInput: Boolean = true,
 )
 
 class InferenceEngine(private val context: Context) {
@@ -38,9 +39,10 @@ class InferenceEngine(private val context: Context) {
             try {
                 Log.d(TAG, "Model loading start: assets/$MODEL_FILE")
                 val startMs = System.currentTimeMillis()
+                // All classes (maxResults -1, no threshold): softmax needs every
+                // score to turn the model's logits into real probabilities.
                 val options = ImageClassifierOptions.builder()
-                    .setMaxResults(3)
-                    .setScoreThreshold(0.0f)
+                    .setMaxResults(-1)
                     .build()
                 ImageClassifier.createFromFileAndOptions(context, MODEL_FILE, options).also {
                     classifier = it
@@ -76,11 +78,12 @@ class InferenceEngine(private val context: Context) {
             ?: return InferenceResult("model unavailable", 0f, 0L)
 
         return withContext(Dispatchers.Default) {
-            // Decode bytes → Bitmap; fall back to synthetic image on failure
+            // Decode bytes → Bitmap. A real task with an undecodable image must not get
+            // a made-up answer, so report invalid input instead of guessing.
             val bitmap: Bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
                 ?: run {
-                    Log.d(TAG, "Inference: image decode failed, using synthetic bitmap")
-                    createSyntheticBitmap()
+                    Log.d(TAG, "Inference: image decode failed")
+                    return@withContext InferenceResult("invalid image", 0f, 0L, validInput = false)
                 }
 
             Log.d(TAG, "Inference start: ${bitmap.width}x${bitmap.height} px")
@@ -95,11 +98,15 @@ class InferenceEngine(private val context: Context) {
                 return@withContext InferenceResult("no result", 0f, inferenceTimeMs)
             }
 
-            val top = results[0].categories[0]
-            val label = top.displayName.ifBlank { top.label }.trim()
-            Log.d(TAG, "Inference finish: \"$label\" ${(top.score * 100).toInt()}% in ${inferenceTimeMs}ms")
+            val top = toTopProbabilities(
+                results[0].categories.map { LabelScore(it.displayName.ifBlank { it.label }.trim(), it.score) },
+                k = 3
+            )
+            val best = top.first()
+            Log.d(TAG, "Inference finish: \"${best.label}\" ${(best.score * 100).toInt()}% in ${inferenceTimeMs}ms " +
+                "(top 3: ${top.joinToString { "${it.label} ${(it.score * 100).toInt()}%" }})")
 
-            InferenceResult(label, top.score, inferenceTimeMs)
+            InferenceResult(best.label, best.score, inferenceTimeMs, top)
         }
     }
 
@@ -110,30 +117,3 @@ class InferenceEngine(private val context: Context) {
     }
 }
 
-/**
- * Generates a 224×224 bitmap with coloured shapes — gives the model a non-trivial input
- * when no real image is available, while still exercising the full inference path.
- */
-fun createSyntheticBitmap(): Bitmap {
-    val size = 224
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    // Background gradient blocks
-    paint.color = android.graphics.Color.rgb(34, 85, 170)
-    canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), paint)
-
-    paint.color = android.graphics.Color.rgb(220, 180, 60)
-    canvas.drawOval(
-        android.graphics.RectF(30f, 30f, 130f, 130f), paint
-    )
-
-    paint.color = android.graphics.Color.rgb(60, 200, 80)
-    canvas.drawRect(110f, 110f, 200f, 200f, paint)
-
-    paint.color = android.graphics.Color.rgb(200, 60, 60)
-    canvas.drawCircle(170f, 50f, 40f, paint)
-
-    return bmp
-}

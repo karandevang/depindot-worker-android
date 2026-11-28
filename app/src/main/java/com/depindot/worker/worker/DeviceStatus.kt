@@ -3,12 +3,9 @@ package com.depindot.worker.worker
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
-import com.depindot.worker.inference.createSyntheticBitmap
-import java.io.ByteArrayOutputStream
 
 /** Snapshot of the conditions that decide whether the device is in the Green Zone. */
 data class DeviceStatus(
@@ -46,12 +43,4 @@ fun isConnectedToWiFi(context: Context): Boolean {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
     return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-}
-
-/** Encodes a synthetic bitmap to JPEG bytes for demo inference. */
-fun syntheticImageBytes(): ByteArray {
-    val bmp = createSyntheticBitmap()
-    val stream = ByteArrayOutputStream()
-    bmp.compress(Bitmap.CompressFormat.JPEG, 90, stream)
-    return stream.toByteArray()
 }

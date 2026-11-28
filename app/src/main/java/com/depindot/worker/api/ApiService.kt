@@ -34,7 +34,25 @@ data class SubmitResultResponse(
     val worker_id: String,
     val results_count: Int,
     val required: Int,
-    val message: String
+    val message: String,
+    val reward: Double? = null,           // what this result earned, USD
+    val earnings: EarningsDto? = null     // worker's updated totals
+)
+
+/** Server-side earnings ledger (USD). Same block in submit-result and worker stats. */
+data class EarningsDto(
+    val total: Double,
+    val last_24h: Double,
+    val last_7d: Double,
+    val paid_tasks: Int,
+    val paid_tasks_24h: Int,
+    val reward_per_task: Double,
+    val currency: String = "USD"
+)
+
+data class WorkerStatsResponse(
+    val worker_id: String,
+    val earnings: EarningsDto? = null
 )
 
 // API Interface
@@ -56,4 +74,9 @@ interface ApiService {
     suspend fun submitResult(
         @Body request: SubmitResultRequest
     ): Response<SubmitResultResponse>
+
+    @GET("api/worker/{id}/stats")
+    suspend fun getWorkerStats(
+        @Path("id") workerId: String
+    ): Response<WorkerStatsResponse>
 }
